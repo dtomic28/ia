@@ -26,7 +26,7 @@ inline bool encryptFile(const std::string& inputPath, const std::string& outputP
     std::ifstream input(inputPath, std::ios::binary | std::ios::ate);
     if (!input) {
         std::cerr << "Could not open " << inputPath << "\n";
-        return false;
+        return false    ;
     }
     const auto fileSize = static_cast<uint64_t>(input.tellg());
     input.seekg(0);

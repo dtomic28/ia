@@ -40,3 +40,5 @@ target_link_libraries(boost_multiprecision INTERFACE Boost::config)
 link_libraries(Boost::multiprecision)
 
 add_subdirectory(vaja1)
+add_subdirectory(vaja2)
+add_subdirectory(vaja3)
