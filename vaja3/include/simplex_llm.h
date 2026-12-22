@@ -1,53 +1,115 @@
 #pragma once
 
 #include <algorithm>
-#include <cmath>
+#include <charconv>
+#include <concepts>
+#include <cstddef>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <stdexcept>
+#include <string>
+#include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
-#include "simplex.h"
+#include "Simplex.h" // the original header, for the shared types and printing
 
-// Simplex method improved by an LLM, same interface as Simplex<T> from simplex.h:
-//   llm::Simplex<double> solver(lp);
-//   SimplexResult<double> result = solver.solve();
+// Source: https://claude.ai/share/34fc0327-cf52-4732-9cba-74c08f120b37
+
 namespace llm {
 
-/**
- * @details Changes compared to simplex.h:
- *
- * Time:
- *   - compact m x n tableau instead of (n+m) x (n+m): row i is constraint i, column j is the j-th non-basic variable,
- *     basis[i] and nonBasis[j] say which variable sits there. No zero rows or columns, rows are contiguous in memory,
- *     so the pivot is one "row_i -= factor * row_l" loop the compiler can vectorize
- *   - rows that don't contain the entering variable (factor == 0) are skipped
- *   - Dantzig's rule: the entering variable has the largest c[e], which usually needs fewer pivots than the first c[e] > 0
- *
- * Numerical stability:
- *   - rows and columns are scaled by powers of 2 before solving, so the largest value in each is between 1 and 2;
- *     powers of 2 only change the exponent, so the scaling itself adds no rounding error
- *   - comparisons with a tolerance instead of exactly 0, so values like 1e-17 left over from rounding
- *     don't become entering variables or pivot elements
- *   - when the ratio test is (almost) tied, the row with the largest pivot element is chosen, dividing by a larger
- *     number amplifies rounding errors less
- *   - after many degenerate pivots in a row (z doesn't change) it switches to Bland's rule, which can't cycle
- */
-template<typename T>
+// Same types as the original, so one LinearProgram can be passed to both solvers
+using ::LinearProgram;
+using ::Matrix;
+using ::printLinearProgram;
+using ::SimplexResult;
+using ::SimplexStatus;
+
+// Same file format and errors as the original, but the file is read in one go and parsed with from_chars
+template<std::floating_point T>
+LinearProgram<T> readLinearProgram(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("Cannot open file: " + path);
+
+    in.seekg(0, std::ios::end);
+    std::string text(static_cast<std::size_t>(in.tellg()), '\0');
+    in.seekg(0);
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+
+    const char* pos = text.data();
+    const char* const end = pos + text.size();
+
+    // Parses the next number and moves pos behind it, returns false at the end of file or on invalid text
+    auto next = [&](auto& value) {
+        while (pos != end && (*pos == ' ' || (*pos >= '\t' && *pos <= '\r')))
+            ++pos;
+        // from_chars doesn't accept a leading '+', operator>> does
+        if (end - pos > 1 && *pos == '+' && pos[1] != '-')
+            ++pos;
+        const auto [ptr, error] = std::from_chars(pos, end, value);
+        pos = ptr;
+        return error == std::errc{};
+    };
+    auto readAll = [&](std::vector<T>& values, const char* name) {
+        for (T& value : values)
+            if (!next(value))
+                throw std::runtime_error(std::string("Not enough values for ") + name + " in: " + path);
+    };
+
+    LinearProgram<T> lp;
+    if (!next(lp.n) || !next(lp.m) || lp.n <= 0 || lp.m <= 0)
+        throw std::runtime_error("Invalid n and m in: " + path);
+
+    lp.A = Matrix<T>(lp.size(), lp.size());
+    lp.b.assign(lp.size(), T{});
+    lp.c.assign(lp.size(), T{});
+    readAll(lp.A.data, "matrix A");
+    readAll(lp.b, "vector b");
+    readAll(lp.c, "vector c");
+    return lp;
+}
+
+template<std::floating_point T>
 class Simplex {
 public:
-    explicit Simplex(const LinearProgram<T>& lp) : lp(lp), m(lp.m), n(lp.n) {}
+    // Copies only the m x n block that holds data, the other blocks of A are zero at the start
+    explicit Simplex(const LinearProgram<T>& lp)
+        : n(lp.n), m(lp.m), width(static_cast<std::size_t>(lp.n) + 1), initial((static_cast<std::size_t>(lp.m) + 1) * width) {
+        for (int r = 0; r < m; r++) {
+            T* row = initial.data() + r * width;
+            for (int s = 0; s < n; s++)
+                row[s] = lp.A(n + r, s);
+            row[n] = lp.b[n + r];
+        }
+        // Objective is stored as one more row, its last cell holds -v
+        T* objective = initial.data() + m * width;
+        for (int s = 0; s < n; s++)
+            objective[s] = lp.c[s];
+
+        for (const T& value : lp.b)
+            if (value < T{})
+                feasible = false;
+    }
 
     SimplexResult<T> solve() {
         if (!initialize())
             return {SimplexStatus::infeasible, {}, T{}};
-
-        scale();
 
         int e;
         while ((e = chooseEntering()) != noIndex) {
             const int l = chooseLeaving(e);
             if (l == noIndex)
                 return {SimplexStatus::unbounded, {}, T{}};
+
+            // z didn't move: after too many such pivots in a row we may be cycling, so switch to Bland's rule
+            // until z improves again
+            const bool degenerate = rowPtr(l)[n] <= epsilon;
+            degeneratePivots = degenerate ? degeneratePivots + 1 : 0;
+            useBland = degeneratePivots > maxDegeneratePivots;
+
             pivot(l, e);
         }
         return buildResult();
@@ -57,189 +119,118 @@ public:
 
 private:
     static constexpr int noIndex = -1;
-    // Values closer to 0 than this are treated as 0: 1024 units of rounding, ~2e-13 for double and ~1e-4 for float
-    static constexpr T tolerance = std::numeric_limits<T>::epsilon() * 1024;
+    static constexpr int maxDegeneratePivots = 50;
+    // Values this close to 0 are treated as rounding error
+    static constexpr T epsilon = std::is_same_v<T, float> ? T(1e-5) : T(1e-9);
 
-    const LinearProgram<T> lp;
-    int m = 0;
-    int n = 0;
+    int n;
+    int m;
+    std::size_t width;      // n coefficients + 1 cell for b
+    std::vector<T> initial; // starting tableau, kept so solve() can be called again
+    bool feasible = true;
 
-    Matrix<T> tableau;          // m x n
-    std::vector<T> b;           // m, value of the basic variable in each row
-    std::vector<T> c;           // n, objective coefficient of each non-basic column
-    std::vector<int> basis;     // m, variable in row i (0 ... n+m-1, like in simplex.h)
-    std::vector<int> nonBasis;  // n, variable in column j
-    std::vector<int> rowExponent;    // row i was divided by 2^rowExponent[i]
-    std::vector<int> columnExponent; // column j (variable j) was divided by 2^columnExponent[j]
-    T v{};
+    std::vector<T> tableau; // rows 0..m-1: constraints | b, row m: c | -v
+    std::vector<int> N;     // N[s] = variable that belongs to column s
+    std::vector<int> B;     // B[r] = variable that belongs to row r
     int pivots = 0;
-    int degenerateStreak = 0;
+    int degeneratePivots = 0;
+    bool useBland = false;
 
-    // Same check as listing 3, then the slack form is copied into the compact tableau
+    T* rowPtr(int r) { return tableau.data() + r * width; }
+    const T* rowPtr(int r) const { return tableau.data() + r * width; }
+
     bool initialize() {
-        for (const T& value : lp.b)
-            if (value < T{})
-                return false;
-
-        tableau = Matrix<T>(m, n);
-        b.assign(m, T{});
-        c.assign(n, T{});
-        basis.resize(m);
-        nonBasis.resize(n);
-        for (int i = 0; i < m; i++) {
-            for (int j = 0; j < n; j++)
-                tableau(i, j) = lp.A(n + i, j);
-            b[i] = lp.b[n + i];
-            basis[i] = n + i;
-        }
-        for (int j = 0; j < n; j++) {
-            c[j] = lp.c[j];
-            nonBasis[j] = j;
-        }
-        v = T{};
         pivots = 0;
-        degenerateStreak = 0;
+        degeneratePivots = 0;
+        useBland = false;
+        if (!feasible)
+            return false;
+
+        tableau = initial;
+        N.resize(n);
+        B.resize(m);
+        for (int s = 0; s < n; s++)
+            N[s] = s;
+        for (int r = 0; r < m; r++)
+            B[r] = n + r;
         return true;
     }
 
-    // Exponent k so that value / 2^k is in [1, 2), 0 for 0
-    static int exponentOf(T value) {
-        return value == T{} ? 0 : std::ilogb(value);
-    }
-
-    /**
-     * @details Rows first (constraint i and b[i] divided by 2^k, slack x_(n+i) is divided too),
-     * then columns (variable x_j multiplied by 2^k, so its column and c[j] are divided by 2^k).
-     * buildResult() undoes both on the solution, z doesn't change.
-     * Multiplying by 2^-k is exact like std::ldexp, but much faster, and both passes go through memory row by row.
-     */
-    void scale() {
-        rowExponent.assign(m, 0);
-        for (int i = 0; i < m; i++) {
-            T* row = &tableau(i, 0);
-            T largest{};
-            for (int j = 0; j < n; j++)
-                largest = std::max(largest, std::abs(row[j]));
-            rowExponent[i] = exponentOf(largest);
-            const T factor = std::ldexp(T{1}, -rowExponent[i]);
-            for (int j = 0; j < n; j++)
-                row[j] *= factor;
-            b[i] *= factor;
-        }
-
-        std::vector<T> largest(n, T{});
-        for (int i = 0; i < m; i++)
-            for (int j = 0; j < n; j++)
-                largest[j] = std::max(largest[j], std::abs(tableau(i, j)));
-
-        columnExponent.assign(n, 0);
-        std::vector<T> factor(n);
-        for (int j = 0; j < n; j++) {
-            columnExponent[j] = exponentOf(largest[j]);
-            factor[j] = std::ldexp(T{1}, -columnExponent[j]);
-            c[j] *= factor[j];
-        }
-        for (int i = 0; i < m; i++) {
-            T* row = &tableau(i, 0);
-            for (int j = 0; j < n; j++)
-                row[j] *= factor[j];
-        }
-    }
-
-    bool useBlandsRule() const { return degenerateStreak > m + n; }
-
-    // Column of the entering variable: largest c (Dantzig), or the smallest variable index with c > 0 (Bland)
+    // Column with the largest c (Dantzig), or the one with the smallest variable index (Bland)
     int chooseEntering() const {
+        const T* c = rowPtr(m);
         int best = noIndex;
-        for (int j = 0; j < n; j++) {
-            if (c[j] <= tolerance)
+        for (int s = 0; s < n; s++) {
+            if (c[s] <= epsilon)
                 continue;
-            if (best == noIndex)
-                best = j;
-            else if (useBlandsRule() ? nonBasis[j] < nonBasis[best] : c[j] > c[best])
-                best = j;
+            if (best == noIndex || (useBland ? N[s] < N[best] : c[s] > c[best]))
+                best = s;
         }
         return best;
     }
 
-    /**
-     * @details Row of the leaving variable. First the smallest ratio b[i] / tableau(i, e) over rows with a pivot element
-     * above the tolerance, then among the rows within the tolerance of it the one with the largest pivot element
-     * (with Bland's rule the smallest variable index instead).
-     */
+    // Row with the smallest b / a, only rows with a > 0 limit the entering variable
     int chooseLeaving(int e) const {
-        T minRatio = std::numeric_limits<T>::infinity();
-        for (int i = 0; i < m; i++)
-            if (tableau(i, e) > tolerance)
-                minRatio = std::min(minRatio, std::max(b[i], T{}) / tableau(i, e));
-        if (minRatio == std::numeric_limits<T>::infinity())
-            return noIndex;
-
-        const T limit = minRatio + tolerance * (1 + minRatio);
         int best = noIndex;
-        for (int i = 0; i < m; i++) {
-            if (tableau(i, e) <= tolerance || std::max(b[i], T{}) / tableau(i, e) > limit)
+        T minDelta = std::numeric_limits<T>::infinity();
+        T bestPivot{};
+        for (int r = 0; r < m; r++) {
+            const T* row = rowPtr(r);
+            const T a = row[e];
+            if (a <= epsilon)
                 continue;
-            if (best == noIndex)
-                best = i;
-            else if (useBlandsRule() ? basis[i] < basis[best] : tableau(i, e) > tableau(best, e))
-                best = i;
+            // b can end up slightly below 0 because of rounding
+            const T delta = std::max(row[n], T{}) / a;
+            // On a tie: Bland needs the smallest index, otherwise the larger pivot is numerically safer
+            const bool winsTie = delta == minDelta && best != noIndex && (useBland ? B[r] < B[best] : a > bestPivot);
+            if (delta < minDelta || winsTie) {
+                minDelta = delta;
+                bestPivot = a;
+                best = r;
+            }
         }
         return best;
     }
 
-    // tableau(l, :) -= ... in one contiguous loop, column e takes over the leaving variable
+    // Swaps the variables of row l and column e in place
     void pivot(int l, int e) {
-        const int columns = n;
-        T* pivotRow = &tableau(l, 0);
-        const T pivotValue = pivotRow[e];
+        T* pivotRow = rowPtr(l);
 
-        // Row l solved for the entering variable, column e now belongs to the leaving one
+        // Solve row l for x_e. Column e now belongs to x_l, whose coefficient is 1 / pivot
+        const T inverse = T{1} / pivotRow[e];
         pivotRow[e] = T{1};
-        for (int j = 0; j < columns; j++)
-            pivotRow[j] /= pivotValue;
-        b[l] /= pivotValue;
+        for (std::size_t j = 0; j < width; j++)
+            pivotRow[j] *= inverse;
 
-        // Every other row: row_i -= factor * row_l, column e gets -factor / pivotValue the same way
-        for (int i = 0; i < m; i++) {
-            if (i == l)
+        // Substitute into all other rows. b, c and v are part of the tableau, so they need no separate code
+        for (int r = 0; r <= m; r++) {
+            if (r == l)
                 continue;
-            T* row = &tableau(i, 0);
+            T* row = rowPtr(r);
             const T factor = row[e];
-            if (factor == T{})
+            if (factor == T{}) // x_e isn't in this row, nothing changes
                 continue;
             row[e] = T{};
-            for (int j = 0; j < columns; j++)
-                row[j] -= factor * pivotRow[j];
-            b[i] -= factor * b[l];
-            if (b[i] < T{} && b[i] > -tolerance)
-                b[i] = T{};
+            subtractScaled(row, pivotRow, factor, width);
         }
 
-        // Objective: the same substitution, plus for v
-        const T factor = c[e];
-        c[e] = T{};
-        for (int j = 0; j < columns; j++)
-            c[j] -= factor * pivotRow[j];
-        v += factor * b[l];
-
-        degenerateStreak = b[l] <= tolerance ? degenerateStreak + 1 : 0;
-        std::swap(basis[l], nonBasis[e]);
+        std::swap(N[e], B[l]);
         pivots++;
     }
 
-    // Values of all n+m variables in the original order and units, like simplex.h returns them
+    // row -= factor * pivotRow. Contiguous and without branches, so the compiler can vectorize it
+    static void subtractScaled(T* row, const T* pivotRow, T factor, std::size_t count) {
+        for (std::size_t j = 0; j < count; j++)
+            row[j] -= factor * pivotRow[j];
+    }
+
+    // Basic variables take their b value, non-basic ones are 0
     SimplexResult<T> buildResult() const {
         SimplexResult<T> result;
-        result.x.assign(lp.size(), T{});
-        for (int i = 0; i < m; i++) {
-            const int variable = basis[i];
-            if (variable < n)
-                result.x[variable] = std::ldexp(b[i], -columnExponent[variable]);
-            else
-                result.x[variable] = std::ldexp(b[i], rowExponent[variable - n]);
-        }
-        result.z = v;
+        result.x.assign(static_cast<std::size_t>(n) + m, T{});
+        for (int r = 0; r < m; r++)
+            result.x[B[r]] = rowPtr(r)[n];
+        result.z = -rowPtr(m)[n];
         return result;
     }
 };

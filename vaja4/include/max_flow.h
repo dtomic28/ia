@@ -8,6 +8,8 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <queue>
+#include <stack>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -173,7 +175,6 @@ private:
     std::vector<std::vector<int>> adjacency; // residual edges leaving each node
     std::vector<char> visited;               // color[v] != WHITE in listing 2
     std::vector<int> parentEdge;             // residual edge the search reached each node through
-    std::vector<int> pending;                // queue of nodes for BFS, stack of residual edges for DFS
 
     F residual(int e) const { return edges[e].limit - edges[e].flow; }
 
@@ -183,58 +184,48 @@ private:
     // Start of residual edge e, its partner points the other way
     int from(int e) const { return edges[e ^ 1].to; }
 
+    // BFS and DFS are the same search, only the container for the waiting nodes is different
     bool findPath(int source, int sink) {
-        std::ranges::fill(visited, 0);
-        return search == PathSearch::bfs ? breadthFirst(source, sink) : depthFirst(source, sink);
+        if (search == PathSearch::bfs)
+            return searchPath<std::queue<int>>(source, sink);
+        return searchPath<std::stack<int>>(source, sink);
     }
 
-    // Queue of nodes: a node is marked when it is first reached, so its path from the source has the fewest edges
-    bool breadthFirst(int source, int sink) {
-        pending.assign(1, source);
+    // Container is std::queue (oldest node first, BFS) or std::stack (newest node first, DFS)
+    template<typename Container>
+    bool searchPath(int source, int sink) {
+        std::ranges::fill(visited, 0);
+        Container waiting;
+        waiting.push(source);
         visited[source] = 1;
-        for (size_t head = 0; head < pending.size(); head++) {
-            for (int e : adjacency[pending[head]]) {
+
+        while (!waiting.empty()) {
+            const int u = takeNext(waiting);
+            if (u == sink)
+                return true;
+
+            for (int e : adjacency[u]) {
                 const int v = edges[e].to;
                 if (visited[v] || !hasCapacity(e))
                     continue;
                 visited[v] = 1;
                 parentEdge[v] = e;
-                if (v == sink)
-                    return true;
-                pending.push_back(v);
+                waiting.push(v);
             }
         }
         return false;
     }
 
-    /**
-     * @details Stack of residual edges: a node is marked when its edge is taken off the stack, so the search always
-     * goes on from the node it reached last, the same order as a recursive DFS.
-     */
-    bool depthFirst(int source, int sink) {
-        pending.clear();
-        visited[source] = 1;
-        pushEdges(source);
-        while (!pending.empty()) {
-            const int e = pending.back();
-            pending.pop_back();
-            const int v = edges[e].to;
-            if (visited[v])
-                continue;
-            visited[v] = 1;
-            parentEdge[v] = e;
-            if (v == sink)
-                return true;
-            pushEdges(v);
-        }
-        return false;
+    static int takeNext(std::queue<int>& queue) {
+        const int node = queue.front();
+        queue.pop();
+        return node;
     }
 
-    // Pushed in reverse, so the first edge of the node is followed first
-    void pushEdges(int u) {
-        for (auto e = adjacency[u].rbegin(); e != adjacency[u].rend(); ++e)
-            if (!visited[edges[*e].to] && hasCapacity(*e))
-                pending.push_back(*e);
+    static int takeNext(std::stack<int>& stack) {
+        const int node = stack.top();
+        stack.pop();
+        return node;
     }
 
     // Follows the parents back from the sink, the path ends up in order from the source to the sink

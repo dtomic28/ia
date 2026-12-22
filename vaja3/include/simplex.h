@@ -10,6 +10,18 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <cmath>
+#include <concepts>
+#include <type_traits>
+
+
+template<std::floating_point T>
+inline T defaultEpsilon = std::is_same_v<T, float> ? T(1e-8) : T(1e-12);
+
+template<std::floating_point T>
+bool isZero(T value, T epsilon = defaultEpsilon<T>) {
+    return std::abs(value) < epsilon;
+}
 
 // Indices are 0-based in code: x1 from the PDF is index 0, x6 is index 5. Only printing adds 1 back.
 
@@ -29,11 +41,6 @@ struct Matrix {
     std::span<const T> row(int i) const { return {data.data() + static_cast<size_t>(i) * cols, static_cast<size_t>(cols)}; }
 };
 
-/**
- * @details Linear program in slack form, laid out like in the PDF:
- * A is (n+m) x (n+m), rows belong to basic variables, columns to non-basic ones,
- * b and c have n+m entries.
- */
 template<typename T>
 struct LinearProgram {
     int n = 0; // original variables
@@ -65,7 +72,6 @@ void readValues(std::istream& in, std::vector<T>& values, const std::string& nam
             throw std::runtime_error("Not enough values for " + name + " in: " + path);
 }
 
-// Listing 4: "n m", then A (n+m rows), then b, then c. Anything after c is ignored.
 template<typename T>
 LinearProgram<T> readLinearProgram(const std::string& path) {
     std::ifstream in(path);
@@ -87,7 +93,6 @@ LinearProgram<T> readLinearProgram(const std::string& path) {
     return lp;
 }
 
-// One line: a label, then every value right-aligned in a column of 10
 inline void printValues(std::ostream& out, std::string_view label, const std::ranges::range auto& values) {
     out << std::format("{:<4}", label);
     for (const auto& value : values)
@@ -106,25 +111,11 @@ void printLinearProgram(const LinearProgram<T>& lp, std::ostream& out = std::cou
     out << '\n';
 }
 
-/**
- * @details Solves a linear program in slack form with the Simplex method (listings 1-3).
- * The state (A, b, c, N, B, v) lives in the class, so every step only needs the two indices
- * it works on: e (entering, non-basic) and l (leaving, basic).
- *
- * The pivot works in place instead of building new copies, which is safe because of an
- * invariant visible in every matrix in the PDF:
- *   - rows of A and entries of b of NON-basic variables are always 0
- *   - columns of A and entries of c of BASIC variables are always 0
- *
- *   Simplex<double> solver(lp);
- *   SimplexResult<double> result = solver.solve();
- */
 template<typename T>
 class Simplex {
 public:
     explicit Simplex(const LinearProgram<T>& lp) : lp(lp) {}
 
-    // Listing 1
     SimplexResult<T> solve() {
         if (!initialize())
             return {SimplexStatus::infeasible, {}, T{}};
@@ -139,12 +130,10 @@ public:
         return buildResult();
     }
 
-    // Pivots done by the last solve(), the running time depends mostly on this
     int pivotCount() const { return pivots; }
 
 private:
     static constexpr int noIndex = -1;
-
     const LinearProgram<T> lp;
     Matrix<T> A;
     std::vector<T> b;
@@ -154,7 +143,7 @@ private:
     T v{};              // current value of the objective function
     int pivots = 0;
 
-    // Listing 3: N = {1 ... n}, B = {n+1 ... n+m}, v = 0. Fails when b has a negative value.
+    //N = {1 ... n}, B = {n+1 ... n+m}, v = 0. Fails when b has a negative value.
     bool initialize() {
         for (const T& value : lp.b)
             if (value < T{})
@@ -177,20 +166,20 @@ private:
     // First e in N with c[e] > 0, or noIndex when z can't be improved anymore
     int chooseEntering() const {
         for (int e : N)
-            if (c[e] > T{})
+            if (c[e] > T{} && !isZero(c[e]))
                 return e;
         return noIndex;
     }
 
     /**
-     * @details l in B with the smallest delta = b[l] / A(l, e). Rows with A(l, e) <= 0 don't limit x_e,
+     * l in B with the smallest delta = b[l] / A(l, e). Rows with A(l, e) <= 0 don't limit x_e,
      * their delta is infinity. Returns noIndex when every delta is infinity, the program is then unbounded.
      */
     int chooseLeaving(int e) const {
         int l = noIndex;
         T minDelta = std::numeric_limits<T>::infinity();
         for (int i : B) {
-            if (A(i, e) <= T{})
+            if (A(i, e) <= T{} || isZero(A(i, e)))
                 continue;
             const T delta = b[i] / A(i, e);
             if (delta < minDelta) {
@@ -201,7 +190,7 @@ private:
         return l;
     }
 
-    // Listing 2: x_e enters the basis, x_l leaves it
+    // x_e enters the basis, x_l leaves it
     void pivot(int l, int e) {
         solveRowForEntering(l, e);
         substituteIntoRows(l, e);
@@ -211,7 +200,7 @@ private:
     }
 
     /**
-     * @details Solves row l for x_e and stores it as row e (empty until now):
+     * Solves row l for x_e and stores it as row e (empty until now):
      *   b[e] = b[l] / A(l, e),  A(e, j) = A(l, j) / A(l, e),  A(e, l) = 1 / A(l, e)
      * Then row l is cleared, x_l is no longer basic.
      */
@@ -229,7 +218,7 @@ private:
     }
 
     /**
-     * @details Substitutes the new x_e into every other constraint row:
+     * Substitutes the new x_e into every other constraint row:
      *   b[i] -= A(i, e) * b[e],  A(i, j) -= A(i, e) * A(e, j)
      * Column l was empty, so it needs no special case. Column e is cleared, x_e is basic now.
      */
@@ -248,7 +237,7 @@ private:
     }
 
     /**
-     * @details The same substitution in z = v + sum c[j] * x_j:
+     * The same substitution in z = v + sum c[j] * x_j:
      *   v += c[e] * b[e],  c[j] -= c[e] * A(e, j)
      * Plus for v, because v is added in z while b is subtracted in the rows.
      */

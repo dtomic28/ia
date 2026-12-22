@@ -7,7 +7,10 @@
 
 #include "lp_generators.h"
 #include "simplex.h"
+#if __has_include("simplex_llm.h")
 #include "simplex_llm.h"
+#define HAS_SIMPLEX_LLM
+#endif
 
 // Keeps the compiler from removing a solve() whose result is never used
 volatile double sink = 0;
@@ -91,8 +94,10 @@ int main(int argc, char* argv[]) {
     try {
         if (valid && implementation == "base")
             return run<Simplex<double>>(mode, argv);
+#ifdef HAS_SIMPLEX_LLM
         if (valid && implementation == "llm")
             return run<llm::Simplex<double>>(mode, argv);
+#endif
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

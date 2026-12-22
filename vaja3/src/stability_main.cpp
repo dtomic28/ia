@@ -6,7 +6,10 @@
 
 #include "lp_generators.h"
 #include "simplex.h"
+#if __has_include("simplex_llm.h")
 #include "simplex_llm.h"
+#define HAS_SIMPLEX_LLM
+#endif
 
 /**
  * @details Solves one program with 32-bit or 64-bit numbers and prints two lines:
@@ -58,26 +61,33 @@ int solveAndPrint(const std::string& path, uint64_t shuffleSeed) {
     return 0;
 }
 
-// Usage: vaja3_stability <float|double> <file> [shuffleSeed] [base|llm]
+// Usage: vaja3_stability <float|double> <file> [shuffleSeed] [base|llm] [epsilon]
+// epsilon replaces the default one in simplex.h, simplex_llm.h has its own
 int main(int argc, char* argv[]) {
-    if (argc < 3 || argc > 5) {
-        std::cerr << "Usage: vaja3_stability <float|double> <file> [shuffleSeed] [base|llm]\n";
+    if (argc < 3 || argc > 6) {
+        std::cerr << "Usage: vaja3_stability <float|double> <file> [shuffleSeed] [base|llm] [epsilon]\n";
         return 1;
     }
 
     const std::string type = argv[1];
     const std::string path = argv[2];
-    const std::string implementation = argc == 5 ? argv[4] : "base";
+    const std::string implementation = argc >= 5 ? argv[4] : "base";
     try {
         const uint64_t shuffleSeed = argc >= 4 ? std::stoull(argv[3]) : 0;
+        if (argc == 6) {
+            defaultEpsilon<float> = std::stof(argv[5]);
+            defaultEpsilon<double> = std::stod(argv[5]);
+        }
         if (implementation == "base" && type == "float")
             return solveAndPrint<float, Simplex<float>>(path, shuffleSeed);
         if (implementation == "base" && type == "double")
             return solveAndPrint<double, Simplex<double>>(path, shuffleSeed);
+#ifdef HAS_SIMPLEX_LLM
         if (implementation == "llm" && type == "float")
             return solveAndPrint<float, llm::Simplex<float>>(path, shuffleSeed);
         if (implementation == "llm" && type == "double")
             return solveAndPrint<double, llm::Simplex<double>>(path, shuffleSeed);
+#endif
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
