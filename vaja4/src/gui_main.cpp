@@ -196,6 +196,8 @@ struct State {
     std::vector<double> cachedFlow;
 
     std::vector<ImVec2> positions; // node centres in [0, 1] x [0, 1]
+    float zoom{1.0f};
+    ImVec2 pan{0, 0}; // how far the graph is moved on the screen, in pixels
     bool showLabels{true};
     bool hideZeroEdges{true};
 };
@@ -249,6 +251,8 @@ static std::vector<ImVec2> layeredLayout(const FlowNetwork& network, int source,
 }
 
 static void resetLayout(State& state) {
+    state.zoom = 1.0f;
+    state.pan = {0, 0};
     if (state.network.nodeCount() == 0)
         state.positions.clear();
     else
@@ -508,7 +512,7 @@ static void drawLegendItem(ImU32 color, const char* text) {
 }
 
 static void drawLegend(const State& state) {
-    ImGui::TextDisabled("Legend:");
+    ImGui::TextDisabled("Scroll to zoom, drag to move.");
     drawLegendItem(sourceColor, "source");
     drawLegendItem(sinkColor, "sink");
     if (!state.solution)
@@ -538,7 +542,14 @@ static void drawGraph(State& state) {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImVec2 available = ImGui::GetContentRegionAvail();
     const ImVec2 size{std::max(available.x, 200.0f), std::max(available.y, 200.0f)};
-    ImGui::Dummy(size);
+    ImGui::InvisibleButton("canvas", size);
+
+    // Mouse wheel zooms, dragging moves the whole graph
+    const ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsItemHovered())
+        state.zoom = std::clamp(state.zoom * (1 + io.MouseWheel * 0.1f), 0.5f, 5.0f);
+    if (ImGui::IsItemActive())
+        state.pan += io.MouseDelta;
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->AddRectFilled(origin, origin + size, backgroundColor);
@@ -547,7 +558,11 @@ static void drawGraph(State& state) {
     // Node centres are in [0, 1] x [0, 1], the margin leaves room for the circles on the border
     const ImVec2 margin{60, 40};
     const ImVec2 area{std::max(size.x - 2 * margin.x, 1.0f), std::max(size.y - 2 * margin.y, 1.0f)};
-    const auto toScreen = [&](ImVec2 position) { return origin + margin + position * area; };
+    const ImVec2 centre = origin + size * 0.5f;
+    const auto toScreen = [&](ImVec2 position) {
+        const ImVec2 point = origin + margin + position * area;
+        return centre + state.pan + (point - centre) * state.zoom;
+    };
 
     std::vector<float> radius(nodeCount);
     for (int i = 0; i < nodeCount; i++)
