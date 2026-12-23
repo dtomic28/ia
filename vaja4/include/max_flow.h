@@ -231,9 +231,15 @@ private:
     // Follows the parents back from the sink, the path ends up in order from the source to the sink
     void tracePath(int source, int sink, std::vector<int>& path) const {
         path.clear();
-        for (int v = sink; v != source; v = from(parentEdge[v]))
-            path.push_back(parentEdge[v]);
-        std::ranges::reverse(path);
+
+        int node = sink;
+        while (node != source) {
+            const int edge = parentEdge[node]; // the edge we reached this node through
+            path.push_back(edge);
+            node = from(edge);                 // go back to where that edge starts
+        }
+
+        std::ranges::reverse(path);            // we went sink -> source, so turn it around
     }
 
     // c_f(p), the smallest residual capacity on the path

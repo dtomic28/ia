@@ -192,10 +192,10 @@ private:
 
     // x_e enters the basis, x_l leaves it
     void pivot(int l, int e) {
-        solveRowForEntering(l, e);
-        substituteIntoRows(l, e);
-        substituteIntoObjective(e);
-        swapBasis(l, e);
+        solveRowForEntering(l, e);  // Solves the leaving row for the entering variable, then clears the leaving row
+        substituteIntoRows(l, e);   // Replaces the entering variable in all other rows with its new expression
+        substituteIntoObjective(e); // Does the same in z, which gives the new v and new coefficients c
+        swapBasis(l, e);            // Entering becomes basic (B), leaving becomes non-basic (N), so its value is 0
         pivots++;
     }
 

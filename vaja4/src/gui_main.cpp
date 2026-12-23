@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
-#include <numbers>
 #include <optional>
 #include <random>
 #include <set>
@@ -197,10 +196,8 @@ struct State {
     std::vector<double> cachedFlow;
 
     std::vector<ImVec2> positions; // node centres in [0, 1] x [0, 1]
-    bool circle{false};
     bool showLabels{true};
     bool hideZeroEdges{true};
-    int dragged{-1};
 };
 
 /**
@@ -251,22 +248,9 @@ static std::vector<ImVec2> layeredLayout(const FlowNetwork& network, int source,
     return positions;
 }
 
-// Nodes on a circle, in order clockwise from the left
-static std::vector<ImVec2> circleLayout(int count) {
-    std::vector<ImVec2> positions(count);
-    for (int i = 0; i < count; i++) {
-        const double angle = std::numbers::pi + 2 * std::numbers::pi * i / count;
-        positions[i] = {static_cast<float>(0.5 + 0.5 * std::cos(angle)), static_cast<float>(0.5 + 0.5 * std::sin(angle))};
-    }
-    return positions;
-}
-
 static void resetLayout(State& state) {
-    state.dragged = -1;
     if (state.network.nodeCount() == 0)
         state.positions.clear();
-    else if (state.circle)
-        state.positions = circleLayout(state.network.nodeCount());
     else
         state.positions = layeredLayout(state.network, state.source, state.sink);
 }
@@ -443,8 +427,7 @@ static void drawSolverControls(State& state) {
     ImGui::EndDisabled();
     if (sourceChanged || sinkChanged) {
         clearSolution(state);
-        if (!state.circle)
-            resetLayout(state);
+        resetLayout(state);
     }
 
     ImGui::RadioButton("BFS (Edmonds-Karp)", &state.search, static_cast<int>(PathSearch::bfs));
@@ -525,7 +508,7 @@ static void drawLegendItem(ImU32 color, const char* text) {
 }
 
 static void drawLegend(const State& state) {
-    ImGui::TextDisabled("Drag the nodes to move them.");
+    ImGui::TextDisabled("Legend:");
     drawLegendItem(sourceColor, "source");
     drawLegendItem(sinkColor, "sink");
     if (!state.solution)
@@ -555,7 +538,7 @@ static void drawGraph(State& state) {
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImVec2 available = ImGui::GetContentRegionAvail();
     const ImVec2 size{std::max(available.x, 200.0f), std::max(available.y, 200.0f)};
-    ImGui::InvisibleButton("canvas", size);
+    ImGui::Dummy(size);
 
     ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->AddRectFilled(origin, origin + size, backgroundColor);
@@ -569,23 +552,6 @@ static void drawGraph(State& state) {
     std::vector<float> radius(nodeCount);
     for (int i = 0; i < nodeCount; i++)
         radius[i] = std::max(minNodeRadius, ImGui::CalcTextSize(network.names[i].c_str()).x * 0.5f + 8);
-
-    const ImVec2 mouse = ImGui::GetMousePos();
-    if (ImGui::IsItemActivated()) {
-        for (int i = nodeCount - 1; i >= 0; i--) {
-            const ImVec2 distance = mouse - toScreen(state.positions[i]);
-            if (distance.x * distance.x + distance.y * distance.y <= radius[i] * radius[i]) {
-                state.dragged = i;
-                break;
-            }
-        }
-    }
-    if (!ImGui::IsItemActive()) {
-        state.dragged = -1;
-    } else if (state.dragged >= 0) {
-        const ImVec2 position = (mouse - origin - margin) / area;
-        state.positions[state.dragged] = {std::clamp(position.x, 0.0f, 1.0f), std::clamp(position.y, 0.0f, 1.0f)};
-    }
 
     const Solution* solution = state.solution ? &*state.solution : nullptr;
     const std::vector<double>* flow = solution ? &shownFlow(state) : nullptr;
@@ -667,14 +633,12 @@ static void drawGraph(State& state) {
         const ImVec2 centre = toScreen(state.positions[i]);
         const ImU32 fill = i == state.source ? sourceColor : i == state.sink ? sinkColor : nodeColor;
         draw->AddCircleFilled(centre, radius[i], fill);
-        draw->AddCircle(centre, radius[i], textColor, 0, i == state.dragged ? 2.5f : 1.5f);
+        draw->AddCircle(centre, radius[i], textColor, 0, 1.5f);
         const char* name = network.names[i].c_str();
         draw->AddText(centre - ImGui::CalcTextSize(name) * 0.5f, textColor, name);
     }
 
     draw->PopClipRect();
-    if (state.dragged >= 0)
-        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
 }
 
 static void drawGraphTab(State& state) {
@@ -685,12 +649,6 @@ static void drawGraphTab(State& state) {
     }
 
     ImGui::Text("%s: %d nodes, %zu edges", state.description.c_str(), network.nodeCount(), network.edges.size());
-    if (ImGui::Checkbox("circle layout", &state.circle))
-        resetLayout(state);
-    ImGui::SameLine();
-    if (ImGui::Button("Reset layout"))
-        resetLayout(state);
-    ImGui::SameLine();
     ImGui::Checkbox("edge labels", &state.showLabels);
     ImGui::SetItemTooltip("Hidden anyway with more than %d edges", maxLabeledEdges);
     ImGui::SameLine();
